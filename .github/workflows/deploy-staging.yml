@@ -1,0 +1,51 @@
+name: Deploy to Staging (Cloud Run)
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  PROJECT_ID: es-clm-staging-123456
+  REGION: us-central1
+  SERVICE_NAME: es-clm-backend
+  WORKLOAD_IDENTITY_PROVIDER: projects/1234567890/locations/global/workloadIdentityPools/github/providers/my-repo
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: 'read'
+      id-token: 'write'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@v2
+      with:
+        workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+        service_account: clm-staging-deployer@${{ env.PROJECT_ID }}.iam.gserviceaccount.com
+
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@v2
+
+    - name: Build Docker Image
+      working-directory: ./backend
+      run: |
+        docker build -t gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}:${{ github.sha }} .
+
+    - name: Push Docker Image
+      run: |
+        gcloud auth configure-docker
+        docker push gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}:${{ github.sha }}
+
+    - name: Deploy to Cloud Run
+      run: |
+        gcloud run deploy ${{ env.SERVICE_NAME }} \
+          --image gcr.io/${{ env.PROJECT_ID }}/${{ env.SERVICE_NAME }}:${{ github.sha }} \
+          --region ${{ env.REGION }} \
+          --platform managed \
+          --allow-unauthenticated \
+          --set-env-vars GCP_PROJECT=${{ env.PROJECT_ID }},DJANGO_SETTINGS_MODULE=config.settings
