@@ -1,0 +1,185 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+
+env:
+  REGION: us-central1
+  BACKEND_SERVICE: es-clm-backend
+  FRONTEND_SERVICE: es-clm-frontend
+  BACKEND_IMAGE: us-central1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID_PROD }}/es-clm/backend
+  FRONTEND_IMAGE: us-central1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID_PROD }}/es-clm/frontend
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: ankane/pgvector:v0.4.2
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Run tests
+        working-directory: backend
+        env:
+          POSTGRES_DB: test_db
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_HOST: localhost
+          POSTGRES_PORT: 5432
+          REDIS_URL: redis://localhost:6379/0
+          SECRET_KEY: test-secret-key-not-for-production
+          DEBUG: 'True'
+        run: python manage.py test --verbosity=2
+
+  deploy-backend:
+    name: Deploy Backend to Production
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT_PROD }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      - name: Build and push backend image
+        run: |
+          docker build -t ${{ env.BACKEND_IMAGE }}:${{ github.sha }} \
+                        -t ${{ env.BACKEND_IMAGE }}:latest \
+                        ./backend
+          docker push ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+          docker push ${{ env.BACKEND_IMAGE }}:latest
+
+      - name: Run database migrations
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.BACKEND_SERVICE }}-migrate
+          region: ${{ env.REGION }}
+          image: ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+          flags: |
+            --no-allow-unauthenticated
+            --set-cloudsql-instances=${{ secrets.CLOUD_SQL_CONNECTION_PROD }}
+            --set-env-vars=GCP_PROJECT=${{ secrets.GCP_PROJECT_ID_PROD }},DJANGO_SETTINGS_MODULE=config.settings,ENVIRONMENT=production,CLOUD_SQL_CONNECTION_NAME=${{ secrets.CLOUD_SQL_CONNECTION_PROD }}
+          command: python
+          args: manage.py migrate --noinput
+
+      - name: Deploy backend to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.BACKEND_SERVICE }}
+          region: ${{ env.REGION }}
+          image: ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+          flags: |
+            --allow-unauthenticated
+            --set-cloudsql-instances=${{ secrets.CLOUD_SQL_CONNECTION_PROD }}
+            --memory=1Gi
+            --cpu=2
+            --min-instances=1
+            --max-instances=10
+            --concurrency=80
+            --timeout=300
+            --set-env-vars=GCP_PROJECT=${{ secrets.GCP_PROJECT_ID_PROD }},DJANGO_SETTINGS_MODULE=config.settings,ENVIRONMENT=production,DEBUG=False,CLOUD_SQL_CONNECTION_NAME=${{ secrets.CLOUD_SQL_CONNECTION_PROD }},USE_GCS=True,GS_BUCKET_NAME=${{ secrets.GCS_BUCKET_PROD }},FRONTEND_URL=${{ secrets.FRONTEND_URL_PROD }},CORS_ALLOWED_ORIGINS=${{ secrets.FRONTEND_URL_PROD }},CSRF_TRUSTED_ORIGINS=${{ secrets.FRONTEND_URL_PROD }},ALLOWED_HOSTS=${{ secrets.BACKEND_HOST_PROD }}
+
+      - name: Show production backend URL
+        run: |
+          echo "Backend deployed to production"
+          gcloud run services describe ${{ env.BACKEND_SERVICE }} \
+            --region=${{ env.REGION }} \
+            --format='value(status.url)'
+
+  deploy-frontend:
+    name: Deploy Frontend to Production
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT_PROD }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      - name: Build and push frontend image
+        run: |
+          docker build \
+            --build-arg VITE_API_URL=${{ secrets.BACKEND_URL_PROD }} \
+            -t ${{ env.FRONTEND_IMAGE }}:${{ github.sha }} \
+            -t ${{ env.FRONTEND_IMAGE }}:latest \
+            ./frontend
+          docker push ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+          docker push ${{ env.FRONTEND_IMAGE }}:latest
+
+      - name: Deploy frontend to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.FRONTEND_SERVICE }}
+          region: ${{ env.REGION }}
+          image: ${{ env.FRONTEND_IMAGE }}:${{ github.sha }}
+          flags: |
+            --allow-unauthenticated
+            --memory=256Mi
+            --cpu=1
+            --min-instances=0
+            --max-instances=5
+            --concurrency=200
+            --port=8080
+
+      - name: Show production frontend URL
+        run: |
+          echo "Frontend deployed to production"
+          gcloud run services describe ${{ env.FRONTEND_SERVICE }} \
+            --region=${{ env.REGION }} \
+            --format='value(status.url)'

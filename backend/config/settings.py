@@ -40,24 +40,34 @@ def access_secret_version(project_id, secret_id, version_id="latest"):
 GCP_PROJECT = os.environ.get('GCP_PROJECT')
 if GCP_PROJECT:
     print("Loading secrets from Google Secret Manager...")
-    db_password = access_secret_version(GCP_PROJECT, "db_password")
-    if db_password:
-        os.environ['DB_PASSWORD'] = db_password
-    django_key = access_secret_version(GCP_PROJECT, "django_secret_key")
-    if django_key:
-        os.environ['SECRET_KEY'] = django_key
+    _secrets_to_load = {
+        'SECRET_KEY': 'django_secret_key',
+        'DB_PASSWORD': 'db_password',
+        'DB_USER': 'db_user',
+        'DB_NAME': 'db_name',
+        'DB_HOST': 'db_host',
+        'REDIS_URL': 'redis_url',
+        'EMAIL_HOST_PASSWORD': 'email_host_password',
+    }
+    for env_key, secret_name in _secrets_to_load.items():
+        value = access_secret_version(GCP_PROJECT, secret_name)
+        if value:
+            os.environ[env_key] = value
 
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
+# --- Core Settings ---
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-+r!-4q-k&-pdbmm9vd@0k&+fe&#!#jrwkcfy$8##drl6a)3&49'
+ENVIRONMENT = os.environ.get('ENVIRONMENT', 'development')
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-dev-only-key-do-not-use-in-production')
 
-ALLOWED_HOSTS = []
+DEBUG = os.environ.get('DEBUG', 'True').lower() in ['true', '1']
+
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',')
+    if h.strip()
+]
 
 
 # Application definition
@@ -69,13 +79,13 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    
+
     'django.contrib.sites',
 
     # Custom apps
     'core',
     'contracts',
-    
+
     # Third-party apps
     'rest_framework',
     'django_filters',
@@ -83,7 +93,7 @@ INSTALLED_APPS = [
     'drf_spectacular',
     'storages',
     'django_celery_results',
-    
+
     # django-allauth
     'allauth',
     'allauth.account',
@@ -130,13 +140,20 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.environ.get('POSTGRES_DB', 'es_clm_db'),
-        'USER': os.environ.get('POSTGRES_USER', 'es_user'),
-        'PASSWORD': os.environ.get('POSTGRES_PASSWORD', 'es_password'),
-        'HOST': os.environ.get('POSTGRES_HOST', 'localhost'),
-        'PORT': os.environ.get('POSTGRES_PORT', '5432'),
+        'NAME': os.environ.get('DB_NAME', os.environ.get('POSTGRES_DB', 'es_clm_db')),
+        'USER': os.environ.get('DB_USER', os.environ.get('POSTGRES_USER', 'es_user')),
+        'PASSWORD': os.environ.get('DB_PASSWORD', os.environ.get('POSTGRES_PASSWORD', '')),
+        'HOST': os.environ.get('DB_HOST', os.environ.get('POSTGRES_HOST', 'localhost')),
+        'PORT': os.environ.get('DB_PORT', os.environ.get('POSTGRES_PORT', '5432')),
     }
 }
+
+# Cloud SQL via Unix socket (Cloud Run)
+DB_SOCKET_DIR = os.environ.get('DB_SOCKET_DIR', '/cloudsql')
+CLOUD_SQL_CONNECTION_NAME = os.environ.get('CLOUD_SQL_CONNECTION_NAME')
+if CLOUD_SQL_CONNECTION_NAME:
+    DATABASES['default']['HOST'] = f'{DB_SOCKET_DIR}/{CLOUD_SQL_CONNECTION_NAME}'
+    DATABASES['default']['PORT'] = ''
 
 
 # Password validation
@@ -174,6 +191,7 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/4.2/howto/static-files/
 
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.2/ref/settings/#default-auto-field
@@ -212,24 +230,44 @@ SOCIALACCOUNT_PROVIDERS = {
 SOCIALACCOUNT_ADAPTER = 'core.adapters.WorkspaceSocialAccountAdapter'
 ACCOUNT_ADAPTER = 'core.adapters.WorkspaceAccountAdapter'
 
+# Frontend URL (used for redirects and CORS)
+FRONTEND_URL = os.environ.get('FRONTEND_URL', 'http://localhost:5173')
+
 # CORS configuration
 CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
+    origin.strip()
+    for origin in os.environ.get('CORS_ALLOWED_ORIGINS', FRONTEND_URL).split(',')
+    if origin.strip()
 ]
+if DEBUG:
+    CORS_ALLOWED_ORIGINS += [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
 CORS_ALLOW_CREDENTIALS = True
+
 CSRF_TRUSTED_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
+    origin.strip()
+    for origin in os.environ.get('CSRF_TRUSTED_ORIGINS', FRONTEND_URL).split(',')
+    if origin.strip()
 ]
-# For local dev: cross-origin cookies between :5173 and :8000
-CSRF_COOKIE_SAMESITE = 'Lax'
-CSRF_COOKIE_HTTPONLY = False  # Allow JS to read the CSRF cookie
-SESSION_COOKIE_SAMESITE = 'Lax'
+if DEBUG:
+    CSRF_TRUSTED_ORIGINS += [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+# Cookie settings
+CSRF_COOKIE_SAMESITE = 'Lax' if DEBUG else 'None'
+CSRF_COOKIE_HTTPONLY = False
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_SAMESITE = 'Lax' if DEBUG else 'None'
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_USE_SESSIONS = False
 
 # After login, redirect back to the React frontend
-LOGIN_REDIRECT_URL = 'http://localhost:5173/'
-ACCOUNT_LOGOUT_REDIRECT_URL = 'http://localhost:5173/'
+LOGIN_REDIRECT_URL = os.environ.get('LOGIN_REDIRECT_URL', f'{FRONTEND_URL}/')
+ACCOUNT_LOGOUT_REDIRECT_URL = os.environ.get('LOGOUT_REDIRECT_URL', f'{FRONTEND_URL}/')
 
 # DRF Configuration
 REST_FRAMEWORK = {
@@ -240,20 +278,15 @@ REST_FRAMEWORK = {
     ],
 }
 
-# Ensure CSRF cookie is accessible to JavaScript and always sent
-CSRF_COOKIE_HTTPONLY = False
-CSRF_USE_SESSIONS = False
-
 AUTH_USER_MODEL = 'core.User'
 
-# Google Cloud Storage Settings for Documents (Phase 2)
-# In local development we will default to local file system unless USE_GCS is set.
+# Google Cloud Storage Settings for Documents
 USE_GCS = os.environ.get('USE_GCS', 'False').lower() in ['true', '1']
 
 if USE_GCS:
     DEFAULT_FILE_STORAGE = 'storages.backends.gcloud.GoogleCloudStorage'
     GS_BUCKET_NAME = os.environ.get('GS_BUCKET_NAME', 'es-clm-documents')
-    GS_PROJECT_ID = os.environ.get('GS_PROJECT_ID', 'es-clm-project')
+    GS_PROJECT_ID = os.environ.get('GS_PROJECT_ID', GCP_PROJECT or '')
 else:
     MEDIA_URL = '/media/'
     MEDIA_ROOT = BASE_DIR / 'media'
@@ -268,11 +301,10 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 
 # Vertex AI Settings
-VERTEX_AI_PROJECT = os.environ.get('VERTEX_AI_PROJECT', 'es-clm-project')
+VERTEX_AI_PROJECT = os.environ.get('VERTEX_AI_PROJECT', GCP_PROJECT or '')
 VERTEX_AI_LOCATION = os.environ.get('VERTEX_AI_LOCATION', 'us-central1')
 
 # Email Configuration
-# Local dev: console backend. Production: set EMAIL_BACKEND=django.core.mail.backends.smtp.EmailBackend
 EMAIL_BACKEND = os.environ.get('EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'noreply@es-clm.com')
 EMAIL_HOST = os.environ.get('EMAIL_HOST', 'smtp.gmail.com')
@@ -280,6 +312,14 @@ EMAIL_PORT = int(os.environ.get('EMAIL_PORT', '587'))
 EMAIL_USE_TLS = os.environ.get('EMAIL_USE_TLS', 'True').lower() in ['true', '1']
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
 EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+
+# Security settings for production
+if not DEBUG:
+    SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'True').lower() in ['true', '1']
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
 
 # Celery Beat Schedule (periodic tasks)
 from celery.schedules import crontab
@@ -298,8 +338,6 @@ CELERY_BEAT_SCHEDULE = {
     },
     'check-sla-breaches': {
         'task': 'contracts.tasks.check_sla_breaches',
-        'schedule': crontab(minute='*/30'),  # Every 30 minutes
+        'schedule': crontab(minute='*/30'),
     },
 }
-
-
